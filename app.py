@@ -3,6 +3,7 @@
 Ejecutar:  streamlit run app.py
 Las fórmulas viven en core.py; los datos viven en Supabase (db.py). Aquí solo hay pantallas.
 """
+import time
 from dataclasses import asdict
 import pandas as pd
 import streamlit as st
@@ -92,11 +93,91 @@ def ejecutar(fn, *args, **kwargs):
         return False
 
 
+# ---------- login (todo lo que sigue exige sesión iniciada) ----------
+MAX_INTENTOS, BLOQUEO_SEG = 5, 60
+
+
+def pantalla_login():
+    _, centro, _ = st.columns([1, 1.2, 1])
+    with centro:
+        st.markdown("## 💲 Costos y Precios Rentables")
+        st.caption("Inicie sesión para continuar.")
+        restante = st.session_state.get("bloqueo_hasta", 0) - time.time()
+        if restante > 0:
+            st.error(f"Demasiados intentos fallidos. Espere {int(restante) + 1} segundos.")
+            return
+        with st.form("login"):
+            usuario_in = st.text_input("Usuario")
+            clave_in = st.text_input("Contraseña", type="password")
+            if st.form_submit_button("Ingresar", use_container_width=True):
+                try:
+                    u = db.autenticar(con, usuario_in, clave_in)
+                except Exception as e:
+                    st.error("No se pudo verificar el acceso. ¿Ejecutó schema_usuarios.sql en Supabase?")
+                    st.caption(f"Detalle: {e}")
+                    return
+                if u:
+                    st.session_state["usuario"] = u
+                    st.session_state["intentos"] = 0
+                    st.rerun()
+                else:
+                    st.session_state["intentos"] = st.session_state.get("intentos", 0) + 1
+                    if st.session_state["intentos"] >= MAX_INTENTOS:
+                        st.session_state["bloqueo_hasta"] = time.time() + BLOQUEO_SEG
+                        st.session_state["intentos"] = 0
+                        st.rerun()
+                    st.error("Usuario o contraseña incorrectos.")
+
+
+def form_cambiar_password(usuario, forzado=False):
+    with st.form("cambiar_password", clear_on_submit=True):
+        actual = st.text_input("Contraseña actual", type="password")
+        nueva = st.text_input(f"Nueva contraseña (mínimo {db.MIN_PASSWORD} caracteres)", type="password")
+        repetir = st.text_input("Repita la nueva contraseña", type="password")
+        if st.form_submit_button("Cambiar contraseña"):
+            if nueva != repetir:
+                st.error("Las contraseñas nuevas no coinciden.")
+            else:
+                try:
+                    db.cambiar_password(con, usuario["username"], actual, nueva)
+                except ValueError as e:
+                    st.error(str(e))
+                except Exception as e:
+                    aviso_error(e)
+                else:
+                    st.session_state["usuario"]["debe_cambiar"] = False
+                    if forzado:
+                        st.rerun()
+                    st.success("Contraseña actualizada en Supabase.")
+
+
+if "usuario" not in st.session_state:
+    pantalla_login()
+    st.stop()
+
+usuario = st.session_state["usuario"]
+
+if usuario.get("debe_cambiar"):
+    _, centro, _ = st.columns([1, 1.2, 1])
+    with centro:
+        st.markdown("## 🔒 Cambie su contraseña")
+        st.warning("Está usando una contraseña inicial. Defina una nueva para continuar.")
+        form_cambiar_password(usuario, forzado=True)
+        if st.button("Cerrar sesión"):
+            st.session_state.clear()
+            st.rerun()
+    st.stop()
+
+
 # ---------- navegación ----------
 st.sidebar.title("💲 Precios Rentables")
-pagina = st.sidebar.radio("Ir a", ["📊 Dashboard", "📋 Productos y recetas", "🥕 Insumos", "⚙️ Parámetros", "💲 Precios rentables"])
+st.sidebar.caption(f"👤 {usuario['nombre']} · {usuario['rol']}")
+pagina = st.sidebar.radio("Ir a", ["📊 Dashboard", "📋 Productos y recetas", "🥕 Insumos", "⚙️ Parámetros", "💲 Precios rentables", "🔒 Seguridad"])
 if st.sidebar.button("🔄 Recargar datos"):
     st.cache_data.clear()
+    st.rerun()
+if st.sidebar.button("🚪 Cerrar sesión"):
+    st.session_state.clear()
     st.rerun()
 
 try:
@@ -358,6 +439,14 @@ elif pagina == "⚙️ Parámetros":
         if st.button("🗑️ Quitar"):
             if ejecutar(db.eliminar_fijo, con, sel):
                 st.rerun()
+
+
+# =====================================================================
+elif pagina == "🔒 Seguridad":
+    st.title("Seguridad")
+    st.caption(f"Sesión iniciada como **{usuario['username']}** ({usuario['rol']}).")
+    st.subheader("Cambiar mi contraseña")
+    form_cambiar_password(usuario)
 
 
 # =====================================================================
