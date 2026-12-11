@@ -1,12 +1,12 @@
-"""Calculadora de Costos y Precios Rentables — interfaz Streamlit.
+"""Calculadora de Costos y Precios Rentables — interfaz Streamlit + Supabase.
 
 Ejecutar:  streamlit run app.py
-Las fórmulas viven en core.py; aquí solo hay pantallas. Nadie puede "descuadrar" una fórmula.
+Las fórmulas viven en core.py; los datos viven en Supabase (db.py). Aquí solo hay pantallas.
 """
-import sqlite3
 from dataclasses import asdict
 import pandas as pd
 import streamlit as st
+from postgrest.exceptions import APIError
 import core, db
 
 st.set_page_config(page_title="Costos y Precios Rentables", page_icon="💲", layout="wide")
@@ -15,15 +15,13 @@ VERDE, NARANJA, ROJO = "#1B4332", "#F28C28", "#C62828"
 COLOR_ESTADO = {"Rentable": "#D8F3DC", "Revisar precio": "#FFE8CC", "Margen insuficiente": "#F28C28",
                 "Pérdida": "#C62828", "Datos incompletos": "#E7E9EB", "Error en parámetros": "#7F1D1D"}
 
-
-@st.cache_resource
-def get_con():
+# ---------- conexión (cliente cacheado con st.cache_resource dentro de db.connect) ----------
+try:
     con = db.connect()
-    db.sembrar_ejemplo(con)          # solo si la base está vacía (datos FICTICIOS)
-    return con
-
-
-con = get_con()
+except Exception as e:
+    st.error("No se pudo crear el cliente de Supabase. Revise los Secrets: sección [supabase] con 'url' y 'key'.")
+    st.caption(f"Detalle: {e}")
+    st.stop()
 
 
 # ---------- utilidades ----------
@@ -69,24 +67,45 @@ def tabla_formateada(df):
     return df.style.format(fm, na_rep="-").map(estilo_estado, subset=["Estado"])
 
 def aviso_error(e):
-    if isinstance(e, sqlite3.IntegrityError):
-        msg = str(e)
-        if "UNIQUE" in msg or "PRIMARY" in msg:
+    """Traduce errores de Postgres/Supabase a mensajes claros."""
+    msg = str(e)
+    code = getattr(e, "code", None)
+    if isinstance(e, APIError):
+        if code == "23505" or "duplicate key" in msg:
             st.error("Ese código ya existe. Use un código único.")
-        elif "FOREIGN KEY" in msg:
+        elif code == "23503" or "foreign key" in msg.lower():
             st.error("No se puede borrar: está siendo usado en una receta (o el código referenciado no existe).")
+        elif code == "23514" or "check constraint" in msg.lower():
+            st.error("Dato inválido: revise que cantidades y rendimientos sean mayores que cero y los montos no sean negativos.")
         else:
-            st.error(f"Dato inválido: {msg}")
+            st.error(f"Error de base de datos: {msg}")
     else:
         st.error(f"Error: {e}")
+
+def ejecutar(fn, *args, **kwargs):
+    """Ejecuta una escritura en Supabase; devuelve True si salió bien."""
+    try:
+        fn(*args, **kwargs)
+        return True
+    except Exception as e:
+        aviso_error(e)
+        return False
 
 
 # ---------- navegación ----------
 st.sidebar.title("💲 Precios Rentables")
 pagina = st.sidebar.radio("Ir a", ["📊 Dashboard", "📋 Productos y recetas", "🥕 Insumos", "⚙️ Parámetros", "💲 Precios rentables"])
-st.sidebar.caption("Los datos cargados al inicio son EJEMPLOS FICTICIOS. Bórrelos o reemplácelos.")
+if st.sidebar.button("🔄 Recargar datos"):
+    st.cache_data.clear()
+    st.rerun()
 
-params, resultados = calcular()
+try:
+    params, resultados = calcular()
+except Exception as e:
+    st.error("No se pudieron leer los datos de Supabase. Verifique que ejecutó el script SQL y que la clave en Secrets es correcta.")
+    st.caption(f"Detalle: {e}")
+    st.stop()
+
 if params.denominador <= 0:
     st.error("⚠️ Los % sobre la venta (impuestos + comisiones efectivas) suman 100% o más. "
              "No se pueden calcular precios sugeridos. Corrija en ⚙️ Parámetros.")
@@ -148,8 +167,8 @@ elif pagina == "🥕 Insumos":
         st.dataframe(tabla.style.format({"Precio total": lambda v: clp(v), "Costo por unidad base": lambda v: clp(v, 2)}),
                      use_container_width=True, hide_index=True)
     else:
-        st.info("Aún no hay insumos.")
-    categorias = db.listar_categorias(con) or db.CATEGORIAS
+        st.info("Aún no hay insumos. Agregue el primero en la pestaña ➕ Agregar insumo.")
+    categorias = db.listar_categorias(con)
     t1, t2 = st.tabs(["➕ Agregar insumo", "✏️ Editar / eliminar"])
     with t1:
         with st.form("nuevo_insumo", clear_on_submit=True):
@@ -161,18 +180,14 @@ elif pagina == "🥕 Insumos":
             if st.form_submit_button("Guardar insumo"):
                 if not codigo.strip() or not nombre.strip() or cantidad <= 0:
                     st.error("Complete código, nombre y una cantidad mayor que cero.")
-                else:
-                    try:
-                        db.guardar_insumo(con, dict(codigo=codigo.strip(), nombre=nombre.strip(), categoria=categoria, proveedor=proveedor,
-                                                    unidad_compra=unidad, cantidad=cantidad, precio_total=precio, obs=obs))
-                        st.success(f"Insumo guardado. Costo por {core.unidad_base(unidad)}: {clp(core.costo_unidad_base(precio, cantidad, unidad), 2)}")
-                        st.rerun()
-                    except Exception as e:
-                        aviso_error(e)
+                elif ejecutar(db.guardar_insumo, con, dict(codigo=codigo.strip(), nombre=nombre.strip(), categoria=categoria, proveedor=proveedor,
+                                                           unidad_compra=unidad, cantidad=cantidad, precio_total=precio, obs=obs)):
+                    st.rerun()
     with t2:
         if ins:
-            sel = st.selectbox("Insumo", [r["codigo"] for r in ins], format_func=lambda c: f"{c} — {db.insumos_dict(con)[c]['nombre']}")
-            cur = db.insumos_dict(con)[sel]
+            insd = db.insumos_dict(con)
+            sel = st.selectbox("Insumo", list(insd), format_func=lambda c: f"{c} — {insd[c]['nombre']}")
+            cur = insd[sel]
             with st.form(f"edit_{sel}"):
                 a, b = st.columns(2)
                 nombre = a.text_input("Nombre", cur["nombre"]); proveedor = b.text_input("Proveedor", cur["proveedor"] or "")
@@ -183,61 +198,63 @@ elif pagina == "🥕 Insumos":
                 precio = b.number_input("Precio total (CLP)", min_value=0.0, value=float(cur["precio_total"]), step=100.0)
                 obs = a.text_input("Observaciones", cur["obs"] or "")
                 if st.form_submit_button("Guardar cambios"):
-                    try:
-                        db.guardar_insumo(con, dict(codigo=sel, nombre=nombre, categoria=categoria, proveedor=proveedor, unidad_compra=unidad,
-                                                    cantidad=cantidad, precio_total=precio, obs=obs), nuevo=False)
-                        st.success("Insumo actualizado. Las recetas afectadas se recalculan solas."); st.rerun()
-                    except Exception as e:
-                        aviso_error(e)
+                    if not nombre.strip() or cantidad <= 0:
+                        st.error("Complete el nombre y una cantidad mayor que cero.")
+                    elif ejecutar(db.guardar_insumo, con, dict(codigo=sel, nombre=nombre.strip(), categoria=categoria, proveedor=proveedor,
+                                                               unidad_compra=unidad, cantidad=cantidad, precio_total=precio, obs=obs), nuevo=False):
+                        st.rerun()
             if st.button(f"🗑️ Eliminar {sel}"):
-                try:
-                    db.eliminar_insumo(con, sel); st.rerun()
-                except Exception as e:
-                    aviso_error(e)
+                if ejecutar(db.eliminar_insumo, con, sel):
+                    st.rerun()
+        else:
+            st.info("No hay insumos para editar.")
 
 
 # =====================================================================
 elif pagina == "📋 Productos y recetas":
     st.title("Productos y recetas")
     prods = db.listar_productos(con)
+    nombre_prod = {p["codigo"]: p["nombre"] for p in prods}
     t_rec, t_prod = st.tabs(["🍳 Receta (ficha técnica)", "📦 Datos del producto"])
 
     with t_prod:
         st.caption("Rendimiento = cuántas unidades/porciones salen de la receta (el costo por unidad = costo de la receta ÷ rendimiento).")
         modo = st.radio("Acción", ["Nuevo producto", "Editar / eliminar"], horizontal=True)
         cur = {}
+        mostrar_form = True
         if modo == "Editar / eliminar":
             if not prods:
-                st.info("No hay productos."); st.stop()
-            sel = st.selectbox("Producto", [p["codigo"] for p in prods], format_func=lambda c: f"{c} — {next(p['nombre'] for p in prods if p['codigo']==c)}")
-            cur = next(p for p in prods if p["codigo"] == sel)
-        with st.form("form_producto", clear_on_submit=(modo == "Nuevo producto")):
-            a, b = st.columns(2)
-            codigo = a.text_input("Código (único)", cur.get("codigo", ""), disabled=bool(cur)); nombre = b.text_input("Nombre", cur.get("nombre", ""))
-            rend = a.number_input("Rendimiento de la receta (unidades)", min_value=0.01, value=float(cur.get("rendimiento", 1.0)), step=1.0)
-            envase = b.number_input("Costo de envases por unidad (CLP)", min_value=0.0, value=float(cur.get("envase", 0.0)), step=10.0)
-            otros = a.number_input("Otros costos variables por unidad (CLP)", min_value=0.0, value=float(cur.get("otros_var", 0.0)), step=10.0)
-            unid = b.number_input("Unidades vendidas por mes", min_value=0.0, value=float(cur.get("unidades_mes", 0.0)), step=10.0)
-            precio = a.number_input("Precio de venta actual (CLP)", min_value=0.0, value=float(cur.get("precio_actual", 0.0)), step=100.0)
-            obs = b.text_input("Observaciones", cur.get("obs", "") or "")
-            if st.form_submit_button("Guardar producto"):
-                if not (codigo.strip() or cur) or not nombre.strip():
-                    st.error("Complete código y nombre.")
-                else:
-                    try:
-                        db.guardar_producto(con, dict(codigo=cur.get("codigo") or codigo.strip(), nombre=nombre.strip(), rendimiento=rend, envase=envase,
-                                                      otros_var=otros, unidades_mes=unid, precio_actual=precio, obs=obs), nuevo=not cur)
-                        st.success("Producto guardado."); st.rerun()
-                    except Exception as e:
-                        aviso_error(e)
-        if cur and st.button(f"🗑️ Eliminar {cur['codigo']} y su receta"):
-            db.eliminar_producto(con, cur["codigo"]); st.rerun()
+                st.info("No hay productos.")
+                mostrar_form = False
+            else:
+                sel = st.selectbox("Producto", list(nombre_prod), format_func=lambda c: f"{c} — {nombre_prod[c]}")
+                cur = next(p for p in prods if p["codigo"] == sel)
+        if mostrar_form:
+            with st.form("form_producto", clear_on_submit=(modo == "Nuevo producto")):
+                a, b = st.columns(2)
+                codigo = a.text_input("Código (único)", cur.get("codigo", ""), disabled=bool(cur)); nombre = b.text_input("Nombre", cur.get("nombre", ""))
+                rend = a.number_input("Rendimiento de la receta (unidades)", min_value=0.01, value=float(cur.get("rendimiento", 1.0)), step=1.0)
+                envase = b.number_input("Costo de envases por unidad (CLP)", min_value=0.0, value=float(cur.get("envase", 0.0)), step=10.0)
+                otros = a.number_input("Otros costos variables por unidad (CLP)", min_value=0.0, value=float(cur.get("otros_var", 0.0)), step=10.0)
+                unid = b.number_input("Unidades vendidas por mes", min_value=0.0, value=float(cur.get("unidades_mes", 0.0)), step=10.0)
+                precio = a.number_input("Precio de venta actual (CLP)", min_value=0.0, value=float(cur.get("precio_actual", 0.0)), step=100.0)
+                obs = b.text_input("Observaciones", cur.get("obs", "") or "")
+                if st.form_submit_button("Guardar producto"):
+                    if not (codigo.strip() or cur) or not nombre.strip():
+                        st.error("Complete código y nombre.")
+                    elif ejecutar(db.guardar_producto, con, dict(codigo=cur.get("codigo") or codigo.strip(), nombre=nombre.strip(), rendimiento=rend,
+                                                                 envase=envase, otros_var=otros, unidades_mes=unid, precio_actual=precio, obs=obs),
+                                  nuevo=not cur):
+                        st.rerun()
+            if cur and st.button(f"🗑️ Eliminar {cur['codigo']} y su receta"):
+                if ejecutar(db.eliminar_producto, con, cur["codigo"]):
+                    st.rerun()
 
     with t_rec:
         if not prods:
             st.info("Primero cree un producto en la pestaña 'Datos del producto'.")
         else:
-            cod = st.selectbox("Producto", [p["codigo"] for p in prods], format_func=lambda c: f"{c} — {next(p['nombre'] for p in prods if p['codigo']==c)}", key="prod_receta")
+            cod = st.selectbox("Producto", list(nombre_prod), format_func=lambda c: f"{c} — {nombre_prod[c]}", key="prod_receta")
             insd = db.insumos_dict(con)
             lineas = db.lineas_producto(con, cod)
             filas = []
@@ -275,18 +292,19 @@ elif pagina == "📋 Productos y recetas":
                 if c3.button("➕ Agregar a la receta"):
                     if cant <= 0:
                         st.error("La cantidad debe ser mayor que cero.")
-                    else:
-                        db.agregar_linea(con, cod, ic, cant, uni); st.rerun()
+                    elif ejecutar(db.agregar_linea, con, cod, ic, cant, uni):
+                        st.rerun()
             if lineas:
                 del_id = st.selectbox("Quitar línea", [l["id"] for l in lineas], format_func=lambda i: next(f"{l['insumo']} — {l['cantidad']} {l['unidad']}" for l in lineas if l["id"] == i))
                 if st.button("🗑️ Quitar de la receta"):
-                    db.eliminar_linea(con, del_id); st.rerun()
+                    if ejecutar(db.eliminar_linea, con, del_id):
+                        st.rerun()
 
 
 # =====================================================================
 elif pagina == "⚙️ Parámetros":
     st.title("Costos y comisiones")
-    st.caption("Todos los valores iniciales son EJEMPLOS. Defina las tasas que correspondan a su negocio.")
+    st.caption("Defina las tasas que correspondan a su negocio. Se guardan en Supabase y se aplican a todos los cálculos.")
     with st.form("params"):
         st.subheader("Cargos sobre la venta y objetivos")
         a, b, c = st.columns(3)
@@ -310,11 +328,11 @@ elif pagina == "⚙️ Parámetros":
         gm = c.number_input("Ganancia mínima por unidad (CLP)", value=float(params.ganancia_min), step=10.0)
         if st.form_submit_button("Guardar parámetros"):
             nuevo = core.Params(imp / 100, ct / 100, mt / 100, cd / 100, md / 100, mk / 100, cmv / 100, cmo / 100, metodo, manual, fact, tc / 100, tp / 100, gm)
-            db.save_params(con, nuevo)
-            if nuevo.denominador <= 0:
-                st.error("Guardado, pero los % sobre la venta suman 100% o más: no se podrán calcular precios sugeridos.")
-            else:
-                st.success("Parámetros guardados."); st.rerun()
+            if ejecutar(db.save_params, con, nuevo):
+                if nuevo.denominador <= 0:
+                    st.error("Guardado, pero los % sobre la venta suman 100% o más: no se podrán calcular precios sugeridos.")
+                else:
+                    st.rerun()
     st.info(f"Comisión de tarjeta efectiva: {pct(params.pct_tarjeta_ef,2)} · Delivery efectiva: {pct(params.pct_delivery_ef,2)} · "
             f"Suma de % sobre la venta: {pct(params.suma_pct,2)} · Denominador (1 − suma): {params.denominador:.4f}")
 
@@ -324,16 +342,22 @@ elif pagina == "⚙️ Parámetros":
     if fijos:
         st.dataframe(pd.DataFrame(fijos).rename(columns={"id": "ID", "descripcion": "Descripción", "valor": "Valor mensual", "categoria": "Categoría"})
                      .style.format({"Valor mensual": lambda v: clp(v)}), use_container_width=True, hide_index=True)
+    else:
+        st.info("Aún no hay costos fijos registrados.")
     st.metric("Total costos fijos mensuales", clp(db.total_fijos(con)))
     with st.form("nuevo_fijo", clear_on_submit=True):
         a, b, c = st.columns(3)
         d = a.text_input("Descripción"); v = b.number_input("Valor mensual (CLP)", 0.0, step=1000.0); cat = c.text_input("Categoría")
-        if st.form_submit_button("Agregar costo fijo") and d.strip():
-            db.agregar_fijo(con, d.strip(), v, cat); st.rerun()
+        if st.form_submit_button("Agregar costo fijo"):
+            if not d.strip():
+                st.error("Ingrese una descripción.")
+            elif ejecutar(db.agregar_fijo, con, d.strip(), v, cat):
+                st.rerun()
     if fijos:
         sel = st.selectbox("Quitar costo fijo", [f["id"] for f in fijos], format_func=lambda i: next(f"{f['descripcion']} ({clp(f['valor'])})" for f in fijos if f["id"] == i))
         if st.button("🗑️ Quitar"):
-            db.eliminar_fijo(con, sel); st.rerun()
+            if ejecutar(db.eliminar_fijo, con, sel):
+                st.rerun()
 
 
 # =====================================================================
