@@ -6,6 +6,9 @@
 Los errores de Postgres se propagan como postgrest.exceptions.APIError (app.py los traduce).
 """
 import datetime as dt
+import hashlib
+import hmac
+import secrets
 from dataclasses import asdict
 
 import streamlit as st
@@ -169,3 +172,61 @@ def save_params(con, p):
     row["id"] = 1
     con.table("parametros").upsert(row).execute()
     _clear()
+
+
+# ---------- usuarios y contraseñas ----------
+# Formatos de hash soportados:
+#   "pbkdf2_sha256$<iteraciones>$<sal>$<hex>"  -> formato actual (SHA-256 con sal e iteraciones, vía hashlib)
+#   "<64 hex>"                                 -> SHA-256 simple (el admin inicial del SQL); se mejora solo al iniciar sesión
+_ITER = 200_000
+MIN_PASSWORD = 8
+
+
+def hash_password(password: str) -> str:
+    sal = secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(sal), _ITER).hex()
+    return f"pbkdf2_sha256${_ITER}${sal}${h}"
+
+
+def verificar_password(password: str, almacenado: str) -> bool:
+    try:
+        if almacenado.startswith("pbkdf2_sha256$"):
+            _, it, sal, h = almacenado.split("$")
+            calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(sal), int(it)).hex()
+            return hmac.compare_digest(calc, h)
+        return hmac.compare_digest(hashlib.sha256(password.encode("utf-8")).hexdigest(), almacenado)
+    except Exception:
+        return False
+
+
+def _usuario_row(con, username):
+    # Sin caché: las credenciales siempre se leen frescas desde Supabase.
+    rows = con.table("usuarios").select("*").eq("username", username).limit(1).execute().data
+    return rows[0] if rows else None
+
+
+def autenticar(con, username: str, password: str):
+    """Devuelve {'username','nombre','rol','debe_cambiar'} si las credenciales son válidas; si no, None."""
+    u = (username or "").strip().lower()
+    row = _usuario_row(con, u) if u else None
+    # Si el usuario no existe, igual se calcula un hash para no revelar (por tiempo) qué usuarios existen.
+    if row is None:
+        verificar_password(password or "", "pbkdf2_sha256$%d$%s$%s" % (_ITER, "00" * 16, "00" * 32))
+        return None
+    if not verificar_password(password or "", row["password_hash"]):
+        return None
+    if not row["password_hash"].startswith("pbkdf2_sha256$"):  # mejora el hash antiguo al primer ingreso
+        con.table("usuarios").update({"password_hash": hash_password(password)}).eq("username", u).execute()
+    return {"username": row["username"], "nombre": row["nombre"], "rol": row["rol"], "debe_cambiar": bool(row["debe_cambiar"])}
+
+
+def cambiar_password(con, username: str, actual: str, nueva: str) -> None:
+    """Cambia la contraseña. Lanza ValueError con un mensaje legible si algo no corresponde."""
+    row = _usuario_row(con, username)
+    if row is None or not verificar_password(actual or "", row["password_hash"]):
+        raise ValueError("La contraseña actual no es correcta.")
+    if len(nueva or "") < MIN_PASSWORD:
+        raise ValueError(f"La nueva contraseña debe tener al menos {MIN_PASSWORD} caracteres.")
+    if nueva == actual:
+        raise ValueError("La nueva contraseña debe ser distinta de la actual.")
+    con.table("usuarios").update({"password_hash": hash_password(nueva), "debe_cambiar": False}).eq("username", username).execute()
